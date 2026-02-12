@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SecureCompress - Kliens oldali Tömörítő</title>
+    <title>SecureCompress - Kliens oldali Tömörítő v2</title>
     
     <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
     <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
@@ -27,12 +27,10 @@
     <div id="root" class="flex-grow"></div>
 
     <script type="text/babel">
-        // PDF.js Worker beállítása (kritikus a PDF rendereléshez)
+        // PDF.js Worker beállítása
         pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 
         const { useState, useRef, useEffect } = React;
-
-        // --- UTILITY FÜGGVÉNYEK ---
 
         const formatBytes = (bytes, decimals = 2) => {
             if (!+bytes) return '0 Bytes';
@@ -43,24 +41,19 @@
             return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
         };
 
-        // --- TÖMÖRÍTÉSI LOGIKA ---
+        // --- OPTIMALIZÁLT TÖMÖRÍTÉSI LOGIKA ---
 
-        const compressImage = async (file, quality) => {
+        const compressImage = async (file, quality, maxWidth) => {
             const options = {
-                maxSizeMB: 1, // Cél a formokhoz, de a quality dominál
-                maxWidthOrHeight: 1920,
+                maxSizeMB: 1, 
+                maxWidthOrHeight: maxWidth, // Most már ezt is figyelembe vesszük
                 useWebWorker: true,
                 initialQuality: quality,
             };
-            try {
-                return await imageCompression(file, options);
-            } catch (error) {
-                console.error("Kép hiba:", error);
-                throw error;
-            }
+            return await imageCompression(file, options);
         };
 
-        const compressPDF = async (file, quality, updateProgress) => {
+        const compressPDF = async (file, quality, maxWidth, updateProgress) => {
             try {
                 const arrayBuffer = await file.arrayBuffer();
                 const pdfDoc = await pdfjsLib.getDocument(arrayBuffer).promise;
@@ -71,19 +64,30 @@
                     updateProgress(`Oldal feldolgozása: ${i} / ${totalPages}`);
                     
                     const page = await pdfDoc.getPage(i);
-                    const viewport = page.getViewport({ scale: 1.5 }); // Enyhe felskálázás a minőségért
+                    const originalViewport = page.getViewport({ scale: 1.0 });
+                    
+                    // --- FONTOS JAVÍTÁS ---
+                    // Kiszámoljuk a skálázást a kívánt pixelszélesség alapján.
+                    // Ha a maxWidth 800px, és az oldal alapból 600px, a scale kb 1.33 lesz.
+                    // Ha az oldal alapból nagy, a scale < 1 lesz, ami drasztikusan csökkenti a méretet.
+                    const scale = maxWidth / originalViewport.width;
+                    const viewport = page.getViewport({ scale: scale });
+
                     const canvas = document.createElement('canvas');
                     const context = canvas.getContext('2d');
                     canvas.height = viewport.height;
                     canvas.width = viewport.width;
 
+                    // Renderelés a csökkentett/méretezett viewportra
                     await page.render({ canvasContext: context, viewport: viewport }).promise;
 
-                    // Canvas konvertálása tömörített képpé (JPEG)
+                    // Canvas -> JPEG konverzió a minőség beállítással
                     const imgDataUrl = canvas.toDataURL('image/jpeg', quality);
                     const imgBytes = await fetch(imgDataUrl).then(res => res.arrayBuffer());
                     
                     const embeddedImage = await newPdfDoc.embedJpg(imgBytes);
+                    
+                    // Az új PDF oldal mérete megegyezik a generált kép méretével
                     const newPage = newPdfDoc.addPage([viewport.width, viewport.height]);
                     newPage.drawImage(embeddedImage, {
                         x: 0, y: 0, width: viewport.width, height: viewport.height,
@@ -105,6 +109,7 @@
         const FileCard = ({ fileData, onRemove }) => {
             const savings = fileData.originalSize - fileData.compressedSize;
             const percent = Math.round((savings / fileData.originalSize) * 100);
+            const isLarger = fileData.compressedSize > fileData.originalSize;
             
             return (
                 <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-200 mb-3 flex items-center justify-between">
@@ -119,8 +124,14 @@
                                 {fileData.status === 'done' && (
                                     <>
                                         <i class="fas fa-arrow-right text-gray-400"></i>
-                                        <span class="font-bold text-green-600">{formatBytes(fileData.compressedSize)}</span>
-                                        <span class="bg-green-100 text-green-700 px-1.5 py-0.5 rounded text-[10px]">-{percent}%</span>
+                                        <span class={`font-bold ${isLarger ? 'text-red-600' : 'text-green-600'}`}>
+                                            {formatBytes(fileData.compressedSize)}
+                                        </span>
+                                        {!isLarger ? (
+                                            <span class="bg-green-100 text-green-700 px-1.5 py-0.5 rounded text-[10px]">-{percent}%</span>
+                                        ) : (
+                                            <span class="bg-red-100 text-red-700 px-1.5 py-0.5 rounded text-[10px]">Növekedett</span>
+                                        )}
                                     </>
                                 )}
                             </div>
@@ -128,7 +139,7 @@
                                 <div class="text-xs text-blue-500 mt-1 animate-pulse">{fileData.progress || 'Feldolgozás...'}</div>
                             )}
                             {fileData.status === 'error' && (
-                                <div class="text-xs text-red-500 mt-1">Hiba történt a feldolgozás során.</div>
+                                <div class="text-xs text-red-500 mt-1">Hiba történt. Próbálj alacsonyabb felbontást.</div>
                             )}
                         </div>
                     </div>
@@ -158,7 +169,11 @@
         const App = () => {
             const [files, setFiles] = useState([]);
             const [isDragging, setIsDragging] = useState(false);
-            const [quality, setQuality] = useState(0.6); // Default 60%
+            
+            // ÚJ STATE: Felbontás vezérlés
+            const [quality, setQuality] = useState(0.5); // 50% JPEG minőség
+            const [resolution, setResolution] = useState(1000); // 1000px szélesség
+            
             const fileInputRef = useRef(null);
 
             const handleDrag = (e) => {
@@ -187,11 +202,11 @@
                     let compressedBlob;
                     
                     if (fileObj.type === 'application/pdf') {
-                        compressedBlob = await compressPDF(fileObj, quality, (msg) => {
+                        compressedBlob = await compressPDF(fileObj, quality, resolution, (msg) => {
                             setFiles(prev => prev.map(f => f.id === id ? { ...f, progress: msg } : f));
                         });
                     } else if (fileObj.type.startsWith('image/')) {
-                        compressedBlob = await compressImage(fileObj, quality);
+                        compressedBlob = await compressImage(fileObj, quality, resolution);
                     } else {
                         throw new Error("Nem támogatott formátum");
                     }
@@ -206,6 +221,7 @@
                     } : f));
 
                 } catch (error) {
+                    console.error(error);
                     setFiles(prev => prev.map(f => f.id === id ? { ...f, status: 'error' } : f));
                 }
             };
@@ -223,44 +239,65 @@
                 if (e.target.files && e.target.files[0]) {
                     [...e.target.files].forEach(processFile);
                 }
-                e.target.value = null; // Reset
+                e.target.value = null;
             };
 
             const removeFile = (id) => {
                 setFiles(prev => {
                     const file = prev.find(f => f.id === id);
-                    if (file && file.downloadUrl) URL.revokeObjectURL(file.downloadUrl); // Memory cleanup
+                    if (file && file.downloadUrl) URL.revokeObjectURL(file.downloadUrl);
                     return prev.filter(f => f.id !== id);
                 });
             };
 
             return (
                 <div class="max-w-3xl mx-auto p-6">
-                    <header class="mb-8 text-center">
-                        <h1 class="text-3xl font-bold text-gray-900 mb-2">SecureCompress</h1>
-                        <p class="text-gray-600">
-                            <i class="fas fa-shield-alt text-green-500 mr-2"></i>
-                            Minden tömörítés a böngésződben történik. A fájlok nem kerülnek feltöltésre szerverre.
+                    <header class="mb-6 text-center">
+                        <h1 class="text-3xl font-bold text-gray-900 mb-2">SecureCompress v2</h1>
+                        <p class="text-gray-600 text-sm">
+                            Optimalizált PDF és Kép tömörítés - Kliens oldalon
                         </p>
                     </header>
 
-                    {/* Controls */}
-                    <div class="bg-white p-6 rounded-xl shadow-sm border border-gray-200 mb-6">
-                        <label class="block text-sm font-medium text-gray-700 mb-2">
-                            Tömörítési szint (Minőség): {Math.round(quality * 100)}%
-                        </label>
-                        <input 
-                            type="range" 
-                            min="0.1" 
-                            max="1.0" 
-                            step="0.1" 
-                            value={quality} 
-                            onChange={(e) => setQuality(parseFloat(e.target.value))}
-                            class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
-                        />
-                        <p class="text-xs text-gray-500 mt-2">
-                            Alacsonyabb minőség = Kisebb fájlméret. A 60% általában ideális dokumentumokhoz.
-                        </p>
+                    {/* Controls Grid */}
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+                        
+                        {/* Quality Control */}
+                        <div class="bg-white p-5 rounded-xl shadow-sm border border-gray-200">
+                            <label class="block text-sm font-bold text-gray-700 mb-2 flex justify-between">
+                                <span>Képminőség (JPEG Quality)</span>
+                                <span class="text-blue-600">{Math.round(quality * 100)}%</span>
+                            </label>
+                            <input 
+                                type="range" min="0.1" max="1.0" step="0.1" 
+                                value={quality} 
+                                onChange={(e) => setQuality(parseFloat(e.target.value))}
+                                class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
+                            />
+                            <p class="text-xs text-gray-400 mt-2">
+                                40-60% általában elegendő dokumentumokhoz.
+                            </p>
+                        </div>
+
+                        {/* Resolution Control */}
+                        <div class="bg-white p-5 rounded-xl shadow-sm border border-gray-200">
+                            <label class="block text-sm font-bold text-gray-700 mb-2">
+                                Maximális Szélesség (Felbontás)
+                            </label>
+                            <select 
+                                value={resolution}
+                                onChange={(e) => setResolution(parseInt(e.target.value))}
+                                class="w-full p-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                            >
+                                <option value="600">Alacsony (600px) - Legkisebb fájl</option>
+                                <option value="1000">Közepes (1000px) - Ajánlott</option>
+                                <option value="1600">Magas (1600px) - Jobb olvashatóság</option>
+                                <option value="2400">Eredeti közeli (2400px)</option>
+                            </select>
+                            <p class="text-xs text-gray-400 mt-2">
+                                Ez csökkenti a fizikai képméretet. Kisebb pixel = Kisebb PDF.
+                            </p>
+                        </div>
                     </div>
 
                     {/* Drop Zone */}
@@ -271,29 +308,20 @@
                         onDrop={handleDrop}
                         onClick={() => fileInputRef.current.click()}
                         class={`
-                            border-2 border-dashed rounded-xl p-10 text-center cursor-pointer transition-all duration-200
+                            border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-all duration-200
                             ${isDragging ? 'border-blue-500 bg-blue-50 scale-[1.02]' : 'border-gray-300 hover:border-gray-400 hover:bg-gray-50'}
                         `}
                     >
-                        <input 
-                            type="file" 
-                            ref={fileInputRef} 
-                            onChange={handleFileSelect} 
-                            class="hidden" 
-                            multiple 
-                            accept="image/jpeg,image/png,application/pdf"
-                        />
-                        <div class="text-gray-400 mb-3">
-                            <i class="fas fa-cloud-upload-alt text-4xl"></i>
-                        </div>
-                        <h3 class="text-lg font-medium text-gray-700">Húzd ide a fájlokat vagy kattints</h3>
-                        <p class="text-sm text-gray-500 mt-1">Támogatott: PDF, JPG, PNG</p>
+                        <input type="file" ref={fileInputRef} onChange={handleFileSelect} class="hidden" multiple accept="image/jpeg,image/png,application/pdf"/>
+                        <div class="text-gray-400 mb-3"><i class="fas fa-file-contract text-4xl"></i></div>
+                        <h3 class="text-lg font-medium text-gray-700">Fájlok feltöltése</h3>
+                        <p class="text-xs text-gray-500 mt-1">Húzd ide vagy kattints</p>
                     </div>
 
                     {/* File List */}
-                    <div class="mt-8">
-                        {files.length > 0 && <h3 class="text-sm font-bold text-gray-500 uppercase tracking-wider mb-4">Feldolgozott fájlok</h3>}
-                        <div class="space-y-3">
+                    <div class="mt-6">
+                        {files.length > 0 && <h3 class="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">Eredmények</h3>}
+                        <div class="space-y-2">
                             {files.map(file => (
                                 <FileCard key={file.id} fileData={file} onRemove={removeFile} />
                             ))}
